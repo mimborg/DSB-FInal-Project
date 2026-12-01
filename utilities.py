@@ -106,6 +106,65 @@ def fetch_bls_series(series_ids, start_year, end_year, api_key, catalog=True):
     return df, titles
 
 
+def fetch_cpi_categories(items, start_year, end_year, api_key):
+    '''
+    Pull CPI categories, preferring the seasonally adjusted (SA) version of each.
+    If BLS has no SA series for an item, fall back to the not-seasonally-adjusted
+    (NSA) one and report it.
+
+    items: {category name: item code}, e.g. cpi_series.category_items()
+
+    Returns:
+        wide    -- DataFrame, one column per category, indexed by month
+        info    -- DataFrame: name, series_id, adjusted (True/False), bls_title
+                   -> CHECK bls_title matches the name you expected
+    '''
+    sa_ids = {f"CUSR0000{code}": name for name, code in items.items()}
+    df, titles = fetch_bls_series(sa_ids, start_year, end_year, api_key)
+    got = set(df["series_id"].unique())
+
+    missing = {name: code for name, code in items.items() if f"CUSR0000{code}" not in got}
+    used = {sid: name for sid, name in sa_ids.items() if sid in got}
+
+    if missing:
+        print(f"No seasonally adjusted series for {list(missing)}; trying NSA versions.")
+        nsa_ids = {f"CUUR0000{code}": name for name, code in missing.items()}
+        df_nsa, titles_nsa = fetch_bls_series(nsa_ids, start_year, end_year, api_key)
+        df = pd.concat([df, df_nsa], ignore_index=True)
+        titles.update(titles_nsa)
+        used.update({sid: name for sid, name in nsa_ids.items()
+                     if sid in set(df_nsa["series_id"].unique())})
+
+    info = pd.DataFrame([
+        {"name": name, "series_id": sid, "adjusted": sid.startswith("CUS"),
+         "bls_title": titles.get(sid)}
+        for sid, name in used.items()
+    ])
+    still_missing = set(items) - set(used.values())
+    if still_missing:
+        print(f"WARNING: nothing returned at all for {sorted(still_missing)} -- check those item codes.")
+
+    return to_wide(df, names=used), info
+
+
+def fetch_fred_series(series, start_date, api_key):
+    '''
+    Pull FRED series into one monthly DataFrame.
+
+    series: {fred_id: column_name}, e.g. cpi_series.FRED_SERIES
+    Requires:  pip install fredapi
+    '''
+    from fredapi import Fred
+
+    fred = Fred(api_key=api_key)
+    cols = {}
+    for fred_id, col in series.items():
+        s = fred.get_series(fred_id, observation_start=start_date)
+        # force month-start dates so it lines up with the BLS data
+        cols[col] = s.resample("MS").mean()
+    return pd.DataFrame(cols).sort_index()
+
+
 def to_wide(df, names=None):
     '''
     Pivot tidy BLS data to one column per series (index = month).
@@ -115,3 +174,4 @@ def to_wide(df, names=None):
     if names:
         wide = wide.rename(columns=names)
     return wide
+
