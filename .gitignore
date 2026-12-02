@@ -1,5 +1,5 @@
 
 env.env
 cpi_categories.csv
-__pycache__/
-data/
+/data
+/__pycache__

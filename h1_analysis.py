@@ -1,3 +1,4 @@
+
 """
 H1: CPI categories naturally split into "flexible" and "sticky" groups.
 
@@ -28,6 +29,19 @@ def monthly_changes(levels):
     every feature below ignores NaNs, so nothing needs filling in.
     '''
     return np.log(levels).diff() * 100
+
+
+def remove_seasonality(changes, columns):
+    '''
+    Simple seasonal adjustment for series BLS only publishes unadjusted:
+    subtract each calendar month's average change (e.g. the typical January jump).
+    Use on the NSA fallback categories so their seasonal swings aren't mistaken for volatility.
+    '''
+    out = changes.copy()
+    for col in columns:
+        s = out[col]
+        out[col] = s - s.groupby(s.index.month).transform("mean") + s.mean()
+    return out
 
 
 # ---------------------------------------------------------------- 2. features
@@ -109,6 +123,46 @@ def permutation_test(clusters, true_labels, n_perm=10_000, seed=42):
     p_value = (np.sum(null >= observed) + 1) / (n_perm + 1)
 
     return {"ari": observed, "p_value": p_value, "null_distribution": null}
+
+
+def feature_diagnostics(features, true_labels, frequency):
+    '''
+    For each feature separately:
+      mannwhitney_p  -- do sticky and flexible categories differ on this feature?
+      spearman_rho   -- does it track months-between-price-changes (the continuous version of the label)?
+    '''
+    from scipy.stats import mannwhitneyu, spearmanr
+
+    lab = pd.Series(true_labels).reindex(features.index)
+    freq = pd.Series(frequency).reindex(features.index)
+    rows = {}
+    for col in features:
+        x = features[col]
+        rows[col] = {
+            "mannwhitney_p": mannwhitneyu(x[lab == "sticky"], x[lab == "flexible"]).pvalue,
+            "spearman_rho": spearmanr(x, freq).statistic,
+        }
+    return pd.DataFrame(rows).T
+
+
+def supervised_check(features, true_labels, n_perm=1000, seed=42):
+    '''
+    Supervised counterpart to the clustering: logistic regression, scored with
+    leave-one-out cross-validation (each category is predicted by a model that
+    never saw it). The permutation p-value comes from refitting on shuffled labels.
+    Returns accuracy, p-value, and the categories it gets wrong.
+    '''
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.model_selection import LeaveOneOut, cross_val_predict, permutation_test_score
+    from sklearn.pipeline import make_pipeline
+
+    y = (pd.Series(true_labels).reindex(features.index) == "sticky").astype(int)
+    pipe = make_pipeline(StandardScaler(), LogisticRegression())
+    acc, _, p = permutation_test_score(pipe, features, y, cv=LeaveOneOut(),
+                                       n_permutations=n_perm, random_state=seed)
+    pred = cross_val_predict(pipe, features, y, cv=LeaveOneOut())
+    return {"accuracy": acc, "p_value": p, "base_rate": max(y.mean(), 1 - y.mean()),
+            "misclassified": list(features.index[pred != y])}
 
 
 def crosstab(clusters, true_labels):
